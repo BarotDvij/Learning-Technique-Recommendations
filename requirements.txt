@@ -6,7 +6,7 @@ numpy>=1.24
 matplotlib>=3.7
 seaborn>=0.13
 google-genai>=1.0
-pypdf>=4.0
+pypdf>=6.12.2
 genanki>=0.14
 
 # Test and CI tooling
