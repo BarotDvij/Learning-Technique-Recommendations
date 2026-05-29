@@ -32,6 +32,7 @@ from src import (
     generate_study_plan,
     grade_answer,
 )
+from src.exports.anki import study_plan_to_anki
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Page configuration
@@ -128,19 +129,22 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
 @st.cache_resource
-def get_default_system() -> LearningStyleSystem:
-    """Build the default system once and reuse across reruns."""
-    return LearningStyleSystem(DEFAULT_TECHNIQUE_GRADES)
+def _get_default_grades_system():
+    """Cache the default technique grades (immutable) once per process."""
+    return DEFAULT_TECHNIQUE_GRADES
 
 
 def get_system() -> LearningStyleSystem:
-    """Get the active system — custom data if uploaded, otherwise default."""
-    grades = st.session_state.get("custom_grades")
-    if grades:
-        return LearningStyleSystem(grades, course_weight=st.session_state.get("course_weight", 0.5))
-    sys = get_default_system()
-    sys.course_weight = st.session_state.get("course_weight", 0.5)
-    return sys
+    """
+    Build a LearningStyleSystem for the current session.
+
+    Always constructs a fresh instance so the per-session course_weight
+    never mutates a shared cached singleton (which would be a race condition
+    in multi-user deployments).
+    """
+    grades = st.session_state.get("custom_grades") or _get_default_grades_system()
+    weight = st.session_state.get("course_weight", 0.5)
+    return LearningStyleSystem(grades, course_weight=weight)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -367,11 +371,30 @@ def render_data_explorer(system: LearningStyleSystem) -> None:
 
 
 def _get_gemini_key() -> str | None:
-    """Pull a Gemini API key from Streamlit secrets if available."""
+    """
+    Resolve a Gemini API key from the first available source:
+
+    1. Streamlit secrets  (``st.secrets["GEMINI_API_KEY"]``)
+    2. ``GEMINI_API_KEY`` environment variable
+    3. ``GOOGLE_API_KEY``  environment variable
+
+    This matches the fallback chain used inside each ``src/`` module so that
+    Docker users who pass ``-e GEMINI_API_KEY=...`` get AI features in the UI.
+    Also rejects the placeholder value from ``secrets.example.toml`` so users
+    who forget to replace it don't silently get 401 errors.
+    """
+    import os
+    key: str | None = None
     try:
-        return st.secrets.get("GEMINI_API_KEY")  # type: ignore[attr-defined]
+        key = st.secrets.get("GEMINI_API_KEY")  # type: ignore[attr-defined]
     except Exception:
+        pass
+    if not key:
+        key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    # Reject the literal placeholder from secrets.example.toml
+    if key and ("your-" in key.lower() or "-here" in key.lower()):
         return None
+    return key or None
 
 
 def render_plan_overview(plan: StudyPlan) -> None:
@@ -709,11 +732,12 @@ def render_study_plan_tab() -> None:
     st.divider()
 
     st.markdown("#### Export")
-    dcols = st.columns(3)
+    dcols = st.columns(4)
     md_bytes = plan.to_markdown().encode("utf-8")
     json_bytes = pd.Series(plan.to_dict()).to_json(indent=2).encode("utf-8")
     start = date.today() + timedelta(days=1)
     ics_bytes = plan.to_ics(start_date=start).encode("utf-8")
+    apkg_bytes = study_plan_to_anki(plan)
     safe_name = "".join(c if c.isalnum() else "_" for c in plan.course_title).strip("_") or "study_plan"
 
     dcols[0].download_button(
@@ -736,6 +760,13 @@ def render_study_plan_tab() -> None:
         data=json_bytes,
         file_name=f"{safe_name}_plan.json",
         mime="application/json",
+        use_container_width=True,
+    )
+    dcols[3].download_button(
+        "Download Anki deck (.apkg)",
+        data=apkg_bytes,
+        file_name=f"{safe_name}_plan.apkg",
+        mime="application/octet-stream",
         use_container_width=True,
     )
 
@@ -970,15 +1001,18 @@ def main() -> None:
                         st.session_state.get("uploaded_filename")
                         != uploaded_syllabus.name
                     ):
-                        with st.spinner(f"Extracting text from {uploaded_syllabus.name}..."):
-                            extracted = extract_syllabus(
-                                file_bytes=uploaded_syllabus.getvalue(),
-                                filename=uploaded_syllabus.name,
-                                api_key=_get_gemini_key(),
-                            )
-                        st.session_state["uploaded_filename"] = uploaded_syllabus.name
-                        st.session_state["uploaded_text"] = extracted.text
-                        st.session_state["uploaded_meta"] = extracted
+                        try:
+                            with st.spinner(f"Extracting text from {uploaded_syllabus.name}..."):
+                                extracted = extract_syllabus(
+                                    file_bytes=uploaded_syllabus.getvalue(),
+                                    filename=uploaded_syllabus.name,
+                                    api_key=_get_gemini_key(),
+                                )
+                            st.session_state["uploaded_filename"] = uploaded_syllabus.name
+                            st.session_state["uploaded_text"] = extracted.text
+                            st.session_state["uploaded_meta"] = extracted
+                        except ValueError as exc:
+                            st.error(str(exc))
 
                 if st.session_state.get("uploaded_text"):
                     meta = st.session_state.get("uploaded_meta")

@@ -23,6 +23,7 @@ from typing import List, Optional
 try:
     from google import genai  # type: ignore
     from google.genai import types as genai_types  # type: ignore
+
     GENAI_AVAILABLE = True
 except ImportError:
     GENAI_AVAILABLE = False
@@ -69,11 +70,7 @@ _GRADE_SCHEMA = {
 def _get_client(api_key: Optional[str]):
     if not GENAI_AVAILABLE:
         return None
-    key = (
-        api_key
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
-    )
+    key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not key:
         return None
     try:
@@ -90,12 +87,13 @@ def _grade_with_llm(
     client,
 ) -> Optional[Grade]:
     """Single Gemini call; returns None on any failure so the caller can fall back."""
+    safe_user = user_answer.strip()[:2000]  # cap; prevents prompt-stuffing
     prompt = (
         "You are a precise, fair tutor grading a student's free-text answer.\n\n"
         f"Question: {question}\n"
         f"Model answer: {expected_answer}\n"
         f"Study technique driving the question: {technique}\n"
-        f"Student's answer: {user_answer}\n\n"
+        f"<student_answer>\n{safe_user}\n</student_answer>\n\n"
         "Grade the student on a 0-5 rubric:\n"
         "  0 = blank / off-topic / no credit\n"
         "  1 = wrong but shows minimal engagement\n"
@@ -125,11 +123,7 @@ def _grade_with_llm(
         score = int(data.get("score", 0))
         score = max(0, min(5, score))
         feedback = str(data.get("feedback", "")).strip()
-        missing = [
-            str(p).strip()
-            for p in (data.get("missing_points") or [])
-            if str(p).strip()
-        ][:3]
+        missing = [str(p).strip() for p in (data.get("missing_points") or []) if str(p).strip()][:3]
         if not feedback:
             return None
         return Grade(
@@ -139,8 +133,10 @@ def _grade_with_llm(
             missing_points=missing,
             source="llm",
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        # Propagate the error type so callers can log/surface it.
+        # grade_answer() will note it in the returned Grade.
+        raise RuntimeError(f"Gemini grading failed: {type(exc).__name__}: {exc}") from exc
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -267,14 +263,22 @@ def grade_answer(
     """
     client = _get_client(api_key)
     if client is not None:
-        llm_grade = _grade_with_llm(
-            question=question,
-            expected_answer=expected_answer,
-            user_answer=user_answer,
-            technique=technique,
-            client=client,
-        )
-        if llm_grade is not None:
-            return llm_grade
+        try:
+            llm_grade = _grade_with_llm(
+                question=question,
+                expected_answer=expected_answer,
+                user_answer=user_answer,
+                technique=technique,
+                client=client,
+            )
+            if llm_grade is not None:
+                return llm_grade
+        except RuntimeError as exc:
+            fallback = _grade_with_fallback(expected_answer, user_answer)
+            fallback.feedback = (
+                f"[AI grading failed — {exc}. Showing offline keyword score.] "
+                + fallback.feedback
+            )
+            return fallback
 
     return _grade_with_fallback(expected_answer, user_answer)
